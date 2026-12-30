@@ -208,6 +208,13 @@ function owedHeartbeat(
 }
 
 /**
+ * The restarts in progress in this process, by store and by the snapshot that
+ * holds the interrupted tool requests. An entry settles when its turn and the
+ * ones before it have ended. See `SessionRunner.beginRestart`.
+ */
+const restartsInProgress = new WeakMap<object, Map<string, Promise<void>>>();
+
+/**
  * Returns `true` when a snapshot status is settled: no further transition will
  * happen on its own. `pending` and `aborting` are the statuses a live worker
  * still moves on (an absent status counts as the documented `completed`
@@ -804,7 +811,7 @@ export class SessionRunner<State = unknown> {
    * transport while the row is still being written.
    */
   get detachRequested(): boolean {
-    return this.detachInFlight !== undefined;
+    return this.detachInFlight !== undefined || !!this.restart?.detach;
   }
   /**
    * Set once the run has settled and its output is decided. A detach that
@@ -827,6 +834,13 @@ export class SessionRunner<State = unknown> {
    * input still queued, as `aborted` rather than `failed` (see `run`).
    */
   private abortSignal?: AbortSignal;
+  /** The restart this run has begun. See {@link beginRestart}. */
+  private restart?: {
+    snapshotId: string;
+    detach: boolean;
+    begun: Promise<void>;
+    end: () => void;
+  };
 
   /**
    * True until the first `customPatch` chunk of the current turn has been
@@ -950,6 +964,9 @@ export class SessionRunner<State = unknown> {
    * is a conversation the caller can continue from; a custom agent commits
    * when it knows the same of its own state.
    *
+   * A turn that restarts interrupted tools fails before the handler runs when
+   * the session already holds their answer (see {@link beginRestart}).
+   *
    * A stop that lands between turns drops the inputs still queued and reports
    * `aborted` with the last committed turn as the resume point.
    */
@@ -1008,6 +1025,7 @@ export class SessionRunner<State = unknown> {
         await run(`runTurn-${this.turnIndex + 1}`, input, async () => {
           let turnResult: TurnResult | void;
           try {
+            await this.beginRestart(input);
             turnResult = await fn(input, turnContext);
           } catch (e) {
             turnThrew = true;
@@ -1060,7 +1078,146 @@ export class SessionRunner<State = unknown> {
         // the invocation resolve with `finishReason: 'failed'`. The caller
         // recovers the resume point from the returned AgentOutput.
         break;
+      } finally {
+        this.endRestart();
       }
+    }
+  }
+
+  /**
+   * Begins the restart of interrupted tools that `input` asks for, if any. The
+   * promise rejects with `FAILED_PRECONDITION` when the session already holds
+   * their answer. A restart request can arrive twice (a double click, a
+   * retried HTTP request), and the second one would run the tools again.
+   *
+   * A second request that arrives while the first one runs waits for it, and
+   * goes on when that turn ends without an answer. This holds for the runs of
+   * this process that share the store object. Any other run sees an answer
+   * once it is stored, and sees a detached run as soon as it has detached.
+   *
+   * Idempotent within a turn. {@link endRestart} ends the restart.
+   */
+  beginRestart(input: AgentInput): Promise<void> | undefined {
+    const paused = this.lastSnapshot;
+    if (!this.store || !paused || !input.resume?.restart?.length) return;
+    const { snapshotId } = paused;
+    if (this.restart?.snapshotId === snapshotId) return this.restart.begun;
+    // The turns after a detach are stored at the end of the run, so no other
+    // request can answer what they interrupt on.
+    if (
+      this.isDetached &&
+      this.session.getVersion() !== this.lastSnapshotVersion
+    ) {
+      return;
+    }
+
+    const restarts = restartsInProgress.get(this.store) ?? new Map();
+    restartsInProgress.set(this.store, restarts);
+    const previous: Promise<void> | undefined = restarts.get(snapshotId);
+    let end!: () => void;
+    // Settles after `previous` as well: a run can be stopped while it waits.
+    const ended = new Promise<void>((resolve) => {
+      end = () => resolve(previous);
+    });
+    restarts.set(snapshotId, ended);
+    void ended.then(() => {
+      if (restarts.get(snapshotId) === ended) restarts.delete(snapshotId);
+    });
+
+    const begin = async () => {
+      // A detached run is in the store before it ends, so there is no need to
+      // wait for it.
+      if (previous) await this.assertNotAnswered(paused);
+      await previous;
+      await this.assertNotAnswered(paused);
+    };
+    this.restart = { snapshotId, detach: !!input.detach, begun: begin(), end };
+    return this.restart.begun;
+  }
+
+  /** Ends the restart this run has begun, if any, so that the next goes on. */
+  endRestart(): void {
+    this.restart?.end();
+    this.restart = undefined;
+  }
+
+  /**
+   * Throws when the first turn after `paused` answered its interrupted tools
+   * or is still running. That turn is found from the session's latest
+   * snapshot, by following the parents.
+   */
+  private async assertNotAnswered(
+    paused: SessionSnapshot<State>
+  ): Promise<void> {
+    const { snapshotId } = paused;
+    const asked = paused.state?.messages ?? [];
+    const latest = await this.latestSnapshot();
+    let first: SessionSnapshot<State> | undefined;
+    for (let row = latest; row;) {
+      const parentId = row.parentId;
+      // Nothing continues `paused` here: it is the latest snapshot itself, or
+      // the latest one is on another branch.
+      if (
+        parentId !== snapshotId &&
+        (row.snapshotId === snapshotId ||
+          !parentId ||
+          row.createdAt < paused.createdAt)
+      ) {
+        return;
+      }
+      // A run that detaches on the interrupt itself stores a copy of `paused`.
+      if (!deepEqual(row.state?.messages, asked)) first = row;
+      if (parentId === snapshotId) break;
+      row = await this.store!.getSnapshot({
+        snapshotId: parentId!,
+        context: getContext(),
+      });
+      if (!row) return;
+    }
+    if (!latest || !first) return;
+    if (first.snapshotId === this.pendingRow?.snapshotId) return;
+
+    const running = owedHeartbeat(first) && !isHeartbeatExpired(first);
+    const messages = first.state?.messages ?? [];
+    // A restarted tool that interrupts again leaves no tool message. It
+    // changes the last message, which holds the tool requests.
+    const answered =
+      messages[asked.length]?.role === 'tool' ||
+      (first.finishReason === 'interrupted' &&
+        messages.length === asked.length &&
+        deepEqual(messages.slice(0, -1), asked.slice(0, -1)));
+    if (!running && !answered) return;
+
+    throw new GenkitError({
+      status: 'FAILED_PRECONDITION',
+      message: running
+        ? `Snapshot '${latest.snapshotId}' continues snapshot ` +
+          `'${snapshotId}' and is still running.`
+        : `The interrupted tool requests of snapshot '${snapshotId}' were ` +
+          `already answered. See snapshot '${latest.snapshotId}' for the ` +
+          `outcome.`,
+      detail: { snapshotId: latest.snapshotId },
+    });
+  }
+
+  /**
+   * The latest snapshot of the session. Undefined when the store rejects the
+   * lookup because the session has branched. Read under the snapshot lock, so
+   * that a pending row this run is writing is known as its own.
+   */
+  private async latestSnapshot(): Promise<SessionSnapshot<State> | undefined> {
+    try {
+      return await this.withSnapLock(() =>
+        this.store!.getSnapshot({
+          sessionId: this.session.sessionId,
+          context: getContext(),
+        })
+      );
+    } catch (e) {
+      if ((e as GenkitError)?.status === 'FAILED_PRECONDITION') {
+        return undefined;
+      }
+      throw e;
     }
   }
 
@@ -1763,6 +1920,9 @@ function assertResumable(snapshot: SessionSnapshot<unknown>): void {
  * pre-queued inputs. A detach-only message (no payload) is consumed here and
  * not forwarded, since it has no turn to process.
  *
+ * A restart of interrupted tools is the exception: while another request
+ * restarts the same tools in this process, it waits here, also when it detaches.
+ *
  * A detach ends the input side: the inputs queued before it, and the payload
  * riding it, are the run's last, and nothing the client sends afterwards
  * reaches the runner. The run settles once those drain, whether or not the
@@ -1776,12 +1936,30 @@ function pipeInputWithDetach<State>(
   rejectDetach: (reason: any) => void
 ): void {
   (async () => {
+    let queued = 0;
+    const queue = (input: AgentInput) => {
+      queued++;
+      target.send(input);
+    };
     try {
       for await (const input of inputStream) {
         // Once the run has settled nothing reads the queue any more, and a
         // detach has no run to move to the background: later inputs are
         // dropped rather than queued or written up as pending.
         if (getRunner()?.runEnded) continue;
+        // A restart is checked here, before a detach writes the pending row
+        // that would hide the session's latest snapshot. Behind a queued input
+        // it is checked in its own turn, which knows the snapshot it answers.
+        // A refused restart ends the run and is never detached: its turn
+        // reports the error.
+        if (queued === getRunner().turnIndex) {
+          try {
+            await getRunner().beginRestart(input);
+          } catch {
+            queue(input);
+            break;
+          }
+        }
         if (input.detach) {
           if (!storeEnabled) {
             rejectDetach(
@@ -1800,11 +1978,11 @@ function pipeInputWithDetach<State>(
           // Only forward to the runner if the input carries a payload beyond
           // the detach directive; a detach-only message has no turn to process.
           if (hasInputPayload(input)) {
-            target.send(input);
+            queue(input);
           }
           if (storeEnabled) break;
         } else {
-          target.send(input);
+          queue(input);
         }
       }
       target.close();
@@ -2173,6 +2351,7 @@ export function defineCustomAgent<State = unknown>(
           // The run has settled: a detach from here on is refused, and the
           // pending row's heartbeat stops before the finalize clears it.
           runner.runEnded = true;
+          runner.endRestart();
           stopHeartbeat();
           arg.abortSignal.removeEventListener('abort', onCallerAbort);
           if (unsubscribe) unsubscribe();

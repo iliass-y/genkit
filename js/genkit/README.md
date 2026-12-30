@@ -447,6 +447,10 @@ try {
 
 Whether a failure is worth another attempt is yours to decide; the framework records the error and leaves the snapshot resumable either way. `err.status` is the model's own status for a model error, and `INTERNAL` for a failed tool whatever the tool threw. Custom agents opt in by throwing `CommittedTurnError`; a bare error rolls the turn back to the previous snapshot. A custom agent that commits failures also has to handle the input with no message or resume that re-attempts a turn, since the runner hands it over as it is.
 
+An agent with a `store` rejects a second `resume.restart` of the same snapshot when the session already contains the tool response of the first one. The turn fails with `FAILED_PRECONDITION`, and `err.details` contains the `snapshotId` of the latest snapshot, which you can load with `loadChat`.
+
+With two servers, or two store objects, the second restart is rejected only once the first turn is stored. It is not rejected when the session has a newer branch. For a tool with side effects, also use `toolRequest.ref` as shown in [Restartable Tools](#restartable-tools).
+
 Agents can be served over HTTP and accessed from the client with `remoteAgent`, which returns the exact same chat API as the server:
 
 ```ts

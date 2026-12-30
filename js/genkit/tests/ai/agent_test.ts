@@ -33,8 +33,11 @@ import {
   defineCustomAgent,
   definePromptAgent,
   type Agent,
+  type AgentInit,
+  type AgentInput,
 } from '../../src/ai/agent.js';
 import { GenerationResponseError, generate } from '../../src/ai/generate.js';
+import type { MessageData } from '../../src/ai/model.js';
 import { definePrompt } from '../../src/ai/prompt.js';
 import { InMemorySessionStore } from '../../src/ai/session-stores.js';
 import {
@@ -2531,6 +2534,716 @@ describe('Agent', () => {
         ['task 1', 'task 2']
       );
     });
+  });
+
+  describe('restarting an interrupted tool twice', () => {
+    /**
+     * An agent whose tool asks for an approval and then transfers. The model
+     * asks for one transfer for each entry of `orders`, then answers `done`.
+     * `onTransfer` runs in the tool, before the transfer. The model fails when
+     * it is called after the transfer named by `failAfter`.
+     */
+    async function setup(options?: {
+      store?: InMemorySessionStore<{}>;
+      orders?: string[];
+      onTransfer?: (order: string) => Promise<void> | undefined;
+      failAfter?: string;
+    }) {
+      const store = options?.store ?? new InMemorySessionStore<{}>();
+      const orders = options?.orders ?? ['A'];
+      const registry = new Registry();
+      registry.apiStability = 'beta';
+      const transfers: string[] = [];
+      const pm = defineProgrammableModel(registry, undefined, 'bankModel');
+      pm.handleResponse = async (req) => {
+        const answered = req.messages.filter((m) => m.role === 'tool').length;
+        const order = orders[answered];
+        if (answered && orders[answered - 1] === options?.failAfter) {
+          throw new Error('model offline');
+        }
+        return {
+          message: {
+            role: 'model',
+            content: order
+              ? [
+                  {
+                    toolRequest: {
+                      name: 'transfer',
+                      input: { order },
+                      ref: `call_${order}`,
+                    },
+                  },
+                ]
+              : [{ text: 'done' }],
+          },
+          finishReason: 'stop',
+        };
+      };
+      defineTool(
+        registry,
+        {
+          name: 'transfer',
+          description: 'Transfers money once approved',
+          inputSchema: z.object({ order: z.string() }),
+          outputSchema: z.string(),
+        },
+        async ({ order }, { resumed }) => {
+          if (!resumed) throw new ToolInterruptError();
+          await options?.onTransfer?.(order);
+          transfers.push(order);
+          return `transferred ${order}`;
+        }
+      );
+      definePrompt(registry, {
+        name: 'bank',
+        model: 'bankModel',
+        tools: ['transfer'],
+      });
+      const agent = definePromptAgent(registry, { promptName: 'bank', store });
+
+      const run = async (init: AgentInit, ...inputs: AgentInput[]) => {
+        const session = agent.streamBidi(init);
+        inputs.forEach((input) => session.send(input));
+        session.close();
+        for await (const _ of session.stream) {
+        }
+        return session.output;
+      };
+      const paused = await run({}, message('transfer'));
+      assert.strictEqual(paused.finishReason, 'interrupted');
+      return { agent, run, store, transfers, snapshotId: paused.snapshotId! };
+    }
+
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+    /** Reads the stream of a run that stays open until its next turn ends. */
+    async function turnEnd(stream: AsyncIterable<AgentStreamChunk>) {
+      const chunks = stream[Symbol.asyncIterator]();
+      for (;;) {
+        const { value, done } = await chunks.next();
+        if (done || value.turnEnd) return value?.turnEnd?.snapshotId;
+      }
+    }
+
+    /** A store that takes some time, as a database over a network does. */
+    class SlowSessionStore extends InMemorySessionStore<{}> {
+      async getSnapshot(options: GetSnapshotOptions) {
+        await sleep(5);
+        return super.getSnapshot(options);
+      }
+      async saveSnapshot(
+        ...args: Parameters<InMemorySessionStore<{}>['saveSnapshot']>
+      ) {
+        const snapshotId = await super.saveSnapshot(...args);
+        await sleep(20);
+        return snapshotId;
+      }
+    }
+
+    const message = (text: string): AgentInput => ({
+      message: { role: 'user', content: [{ text }] },
+    });
+
+    const approve = (order: string): AgentInput => ({
+      resume: {
+        restart: [
+          {
+            toolRequest: {
+              name: 'transfer',
+              input: { order },
+              ref: `call_${order}`,
+            },
+            metadata: { resumed: { approved: true } },
+          },
+        ],
+      },
+    });
+
+    const decline = (order: string): AgentInput => ({
+      resume: {
+        respond: [
+          {
+            toolResponse: {
+              name: 'transfer',
+              ref: `call_${order}`,
+              output: 'declined',
+            },
+          },
+        ],
+      },
+    });
+
+    it('rejects the second approval and names the snapshot with the outcome', async () => {
+      const { run, store, transfers, snapshotId } = await setup();
+
+      const first = await run({ snapshotId }, approve('A'));
+      const second = await run({ snapshotId }, approve('A'));
+
+      assert.deepStrictEqual(transfers, ['A']);
+      assert.strictEqual(first.finishReason, 'stop');
+      assert.strictEqual(second.finishReason, 'failed');
+      assert.strictEqual(second.error?.status, 'FAILED_PRECONDITION');
+      assert.deepStrictEqual(second.error?.details, {
+        snapshotId: first.snapshotId,
+      });
+      const { sessionId } = (await store.getSnapshot({ snapshotId }))!;
+      const latest = await store.getSnapshot({ sessionId });
+      assert.strictEqual(latest?.snapshotId, first.snapshotId);
+    });
+
+    it('runs the tool once for approvals at the same time', async () => {
+      const { run, transfers, snapshotId } = await setup();
+
+      const outputs = await Promise.all(
+        Array.from({ length: 5 }, () => run({ snapshotId }, approve('A')))
+      );
+
+      assert.deepStrictEqual(transfers, ['A']);
+      assert.deepStrictEqual(outputs.map((o) => o.finishReason).sort(), [
+        'failed',
+        'failed',
+        'failed',
+        'failed',
+        'stop',
+      ]);
+    });
+
+    it('lets a waiting approval run when the one before it is invalid', async () => {
+      const { run, transfers, snapshotId } = await setup();
+
+      const [forged, valid] = await Promise.all([
+        run({ snapshotId }, approve('B')),
+        run({ snapshotId }, approve('A')),
+      ]);
+
+      assert.strictEqual(forged.error?.status, 'INVALID_ARGUMENT');
+      assert.strictEqual(valid.finishReason, 'stop');
+      assert.deepStrictEqual(transfers, ['A']);
+    });
+
+    it('rejects the second approval when the model failed after the tool', async () => {
+      const { run, transfers, snapshotId } = await setup({ failAfter: 'A' });
+
+      const first = await run({ snapshotId }, approve('A'));
+      const second = await run({ snapshotId }, approve('A'));
+
+      assert.strictEqual(first.error?.message, 'model offline');
+      assert.strictEqual(second.error?.status, 'FAILED_PRECONDITION');
+      assert.deepStrictEqual(second.error?.details, {
+        snapshotId: first.snapshotId,
+      });
+      assert.deepStrictEqual(transfers, ['A']);
+    });
+
+    it('keeps the next interrupt open after a late duplicate', async () => {
+      const { run, transfers, snapshotId } = await setup({
+        orders: ['A', 'B'],
+      });
+      const next = await run({ snapshotId }, approve('A'));
+      assert.strictEqual(next.finishReason, 'interrupted');
+
+      const late = await run({ snapshotId }, approve('A'));
+      assert.strictEqual(late.error?.status, 'FAILED_PRECONDITION');
+
+      const last = await run({ snapshotId: next.snapshotId }, approve('B'));
+      assert.strictEqual(last.finishReason, 'stop');
+      assert.deepStrictEqual(transfers, ['A', 'B']);
+    });
+
+    it('rejects the second approval when the tool interrupts again', async () => {
+      let steps = 0;
+      const { run, transfers, snapshotId } = await setup({
+        onTransfer: async () => {
+          if (++steps === 1) throw new ToolInterruptError({ step: 2 });
+        },
+      });
+      const next = await run({ snapshotId }, approve('A'));
+      assert.strictEqual(next.finishReason, 'interrupted');
+
+      const late = await run({ snapshotId }, approve('A'));
+      assert.strictEqual(late.error?.status, 'FAILED_PRECONDITION');
+      assert.deepStrictEqual(transfers, []);
+
+      const last = await run({ snapshotId: next.snapshotId }, approve('A'));
+      assert.strictEqual(last.finishReason, 'stop');
+      assert.deepStrictEqual(transfers, ['A']);
+    });
+
+    it('rejects an approval after a response to the same interrupt', async () => {
+      const { run, transfers, snapshotId } = await setup();
+      const declined = await run({ snapshotId }, decline('A'));
+      assert.strictEqual(declined.finishReason, 'stop');
+
+      const late = await run({ snapshotId }, approve('A'));
+
+      assert.strictEqual(late.error?.status, 'FAILED_PRECONDITION');
+      assert.deepStrictEqual(transfers, []);
+    });
+
+    for (const detach of [false, true]) {
+      it(`rejects ${detach ? 'a detached' : 'an'} approval while a detached one runs`, async () => {
+        let finish!: () => void;
+        const bank = new Promise<void>((resolve) => (finish = resolve));
+        const { run, store, transfers, snapshotId } = await setup({
+          onTransfer: () => bank,
+        });
+
+        const first = await run(
+          { snapshotId },
+          { ...approve('A'), detach: true }
+        );
+        const second = await run(
+          { snapshotId },
+          { ...approve('A'), ...(detach && { detach }) }
+        );
+        finish();
+        await waitForSnapshotStatus(store, first.snapshotId!, 'completed');
+
+        assert.strictEqual(first.finishReason, 'detached');
+        assert.strictEqual(second.finishReason, 'failed');
+        assert.deepStrictEqual(second.error?.details, {
+          snapshotId: first.snapshotId,
+        });
+        assert.deepStrictEqual(transfers, ['A']);
+      });
+    }
+
+    it('rejects an approval when the store gives the detached row an empty state', async () => {
+      let finish!: () => void;
+      const bank = new Promise<void>((resolve) => (finish = resolve));
+      const store = new (class extends InMemorySessionStore<{}> {
+        async getSnapshot(options: GetSnapshotOptions) {
+          const snapshot = await super.getSnapshot(options);
+          return snapshot && { ...snapshot, state: snapshot.state ?? {} };
+        }
+      })();
+      const { run, transfers, snapshotId } = await setup({
+        store,
+        onTransfer: () => bank,
+      });
+
+      const first = await run(
+        { snapshotId },
+        { ...approve('A'), detach: true }
+      );
+      const second = await run({ snapshotId }, approve('A'));
+      finish();
+      await waitForSnapshotStatus(store, first.snapshotId!, 'completed');
+
+      assert.strictEqual(second.error?.status, 'FAILED_PRECONDITION');
+      assert.deepStrictEqual(transfers, ['A']);
+    });
+
+    it('accepts an approval when the worker of a detached one has died', async () => {
+      const { run, store, transfers, snapshotId } = await setup();
+      const { sessionId } = (await store.getSnapshot({ snapshotId }))!;
+      const row = reserveSnapshotId();
+      await store.saveSnapshot(row, () => ({
+        snapshotId: row,
+        sessionId,
+        parentId: snapshotId,
+        createdAt: new Date().toISOString(),
+        status: 'pending',
+        heartbeatAt: new Date(0).toISOString(),
+      }));
+
+      const output = await run({ snapshotId }, approve('A'));
+
+      assert.strictEqual(output.finishReason, 'stop');
+      assert.deepStrictEqual(transfers, ['A']);
+    });
+
+    for (const rejectBranchingSessions of [false, true]) {
+      it(`accepts an approval in a branched session (rejectBranchingSessions: ${rejectBranchingSessions})`, async () => {
+        const { run, transfers, snapshotId } = await setup({
+          store: new InMemorySessionStore<{}>({ rejectBranchingSessions }),
+        });
+        await run({ snapshotId }, message('to whom?'));
+        await run({ snapshotId }, message('how much?'));
+
+        const output = await run({ snapshotId }, approve('A'));
+
+        assert.strictEqual(output.finishReason, 'stop');
+        assert.deepStrictEqual(transfers, ['A']);
+      });
+    }
+
+    it('accepts an approval after another branch answered its own', async () => {
+      const { run, transfers, snapshotId } = await setup();
+      const one = await run({ snapshotId }, message('to whom?'));
+      const other = await run({ snapshotId }, message('how much?'));
+      await run({ snapshotId: other.snapshotId }, approve('A'));
+
+      const output = await run({ snapshotId: one.snapshotId }, approve('A'));
+
+      assert.strictEqual(output.finishReason, 'stop');
+      assert.deepStrictEqual(transfers, ['A', 'A']);
+    });
+
+    for (const answered of [false, true]) {
+      it(`${answered ? 'rejects' : 'accepts'} an approval after a detach on the interrupt${answered ? ' and an approval of the detached row' : ''}`, async () => {
+        const { agent, run, store, transfers } = await setup();
+        const session = agent.streamBidi({});
+        session.send(message('transfer'));
+        const snapshotId = await turnEnd(session.stream);
+        session.send({ detach: true });
+        const row = (await session.output).snapshotId!;
+        await waitForSnapshotStatus(store, row, 'completed');
+        if (answered) await run({ snapshotId: row }, approve('A'));
+
+        const output = await run({ snapshotId }, approve('A'));
+
+        assert.strictEqual(output.finishReason, answered ? 'failed' : 'stop');
+        assert.deepStrictEqual(transfers, ['A']);
+      });
+    }
+
+    it('accepts an approval after a message to an agent that trims its history', async () => {
+      const registry = new Registry();
+      registry.apiStability = 'beta';
+      let transfers = 0;
+      const toolRequest = { name: 'transfer', input: {}, ref: 'call_A' };
+      const agent = defineCustomAgent(
+        registry,
+        { name: 'bank', store: new InMemorySessionStore<{}>() },
+        async (session) => {
+          await session.run(async (input) => {
+            if (input.resume) {
+              transfers++;
+              return { finishReason: 'stop' };
+            }
+            const asked: MessageData = {
+              role: 'model',
+              content: [{ toolRequest }],
+            };
+            session.setMessages([...session.getMessages().slice(-1), asked]);
+            return { finishReason: 'interrupted' };
+          });
+          return {};
+        }
+      );
+      const run = async (init: AgentInit, input: AgentInput) => {
+        const stream = agent.streamBidi(init);
+        stream.send(input);
+        stream.close();
+        return stream.output;
+      };
+      const { snapshotId } = await run({}, message('transfer'));
+      await run({ snapshotId }, message('to whom?'));
+
+      const output = await run({ snapshotId }, approve('A'));
+
+      assert.strictEqual(output.finishReason, 'stop');
+      assert.strictEqual(transfers, 1);
+    });
+
+    it('rejects a late duplicate while a later turn runs detached', async () => {
+      let finish!: () => void;
+      const bank = new Promise<void>((resolve) => (finish = resolve));
+      const { run, store, transfers, snapshotId } = await setup({
+        orders: ['A', 'B'],
+        onTransfer: (order) => (order === 'B' ? bank : undefined),
+      });
+      const next = await run({ snapshotId }, approve('A'));
+      const detached = await run(
+        { snapshotId: next.snapshotId },
+        { ...approve('B'), detach: true }
+      );
+
+      const late = await run({ snapshotId }, approve('A'));
+      finish();
+      await waitForSnapshotStatus(store, detached.snapshotId!, 'completed');
+
+      assert.strictEqual(late.error?.status, 'FAILED_PRECONDITION');
+      assert.match(late.error!.message, /already answered/);
+      assert.deepStrictEqual(transfers, ['A', 'B']);
+    });
+
+    it('answers a waiting approval while the stream of the first is open', async () => {
+      let finish!: () => void;
+      const bank = new Promise<void>((resolve) => (finish = resolve));
+      const { agent, run, transfers, snapshotId } = await setup({
+        onTransfer: () => bank,
+      });
+      const first = agent.streamBidi({ snapshotId });
+      first.send(approve('A'));
+      await sleep(10);
+      const waiting = run({ snapshotId }, approve('A'));
+      await sleep(10);
+
+      finish();
+      const second = await waiting;
+      first.close();
+
+      assert.strictEqual(second.error?.status, 'FAILED_PRECONDITION');
+      assert.strictEqual((await first.output).finishReason, 'stop');
+      assert.deepStrictEqual(transfers, ['A']);
+    });
+
+    it('keeps the others waiting when a waiting approval is stopped', async () => {
+      let finish!: () => void;
+      const bank = new Promise<void>((resolve) => (finish = resolve));
+      const { agent, run, transfers, snapshotId } = await setup({
+        onTransfer: () => bank,
+      });
+      const first = run({ snapshotId }, approve('A'));
+      await sleep(10);
+
+      const controller = new AbortController();
+      const second = agent.streamBidi(
+        { snapshotId },
+        { abortSignal: controller.signal }
+      );
+      second.send(approve('A'));
+      await sleep(10);
+      const third = run({ snapshotId }, approve('A'));
+      controller.abort();
+      assert.strictEqual((await second.output).finishReason, 'aborted');
+      await sleep(10);
+      finish();
+
+      assert.strictEqual((await first).finishReason, 'stop');
+      assert.strictEqual((await third).error?.status, 'FAILED_PRECONDITION');
+      assert.deepStrictEqual(transfers, ['A']);
+    });
+
+    it('rejects a detached approval of an open stream after another request sent it', async () => {
+      const { agent, run, transfers, snapshotId } = await setup({
+        orders: ['A', 'B'],
+      });
+      const session = agent.streamBidi({ snapshotId });
+      session.send(approve('A'));
+      const next = await turnEnd(session.stream);
+      const other = await run({ snapshotId: next }, approve('B'));
+      assert.strictEqual(other.finishReason, 'stop');
+
+      session.send({ ...approve('B'), detach: true });
+
+      const output = await session.output;
+      assert.strictEqual(output.finishReason, 'failed');
+      assert.strictEqual(output.error?.status, 'FAILED_PRECONDITION');
+      assert.deepStrictEqual(transfers, ['A', 'B']);
+    });
+
+    it('stops an open stream whose approval waits for another request', async () => {
+      let finish!: () => void;
+      const bank = new Promise<void>((resolve) => (finish = resolve));
+      const { agent, run, transfers, snapshotId } = await setup({
+        orders: ['A', 'B'],
+        onTransfer: (order) => (order === 'B' ? bank : undefined),
+      });
+      const controller = new AbortController();
+      const session = agent.streamBidi(
+        { snapshotId },
+        { abortSignal: controller.signal }
+      );
+      session.send(approve('A'));
+      const next = await turnEnd(session.stream);
+      const other = run({ snapshotId: next }, approve('B'));
+      await sleep(10);
+      session.send(approve('B'));
+      await sleep(10);
+
+      controller.abort();
+      assert.strictEqual((await session.output).finishReason, 'aborted');
+      finish();
+
+      assert.strictEqual((await other).finishReason, 'stop');
+      assert.deepStrictEqual(transfers, ['A', 'B']);
+    });
+
+    it('detaches an approval that is queued behind a message', async () => {
+      const { run, store, transfers, snapshotId } = await setup();
+      await run({ snapshotId }, approve('A'));
+
+      const output = await run({ snapshotId }, message('how much?'), {
+        ...approve('A'),
+        detach: true,
+      });
+
+      assert.strictEqual(output.finishReason, 'detached');
+      await waitForSnapshotStatus(store, output.snapshotId!, 'completed');
+      assert.deepStrictEqual(transfers, ['A', 'A']);
+    });
+
+    it('accepts a queued approval of a detached run after another request answered the first', async () => {
+      let finish!: () => void;
+      const bank = new Promise<void>((resolve) => (finish = resolve));
+      const { run, store, transfers, snapshotId } = await setup({
+        orders: ['A', 'B'],
+        onTransfer: (order) => (order === 'A' ? bank : undefined),
+      });
+      const output = await run({ snapshotId }, approve('A'), {
+        ...approve('B'),
+        detach: true,
+      });
+      await sleep(5);
+      await run({ snapshotId }, decline('A'));
+
+      finish();
+      await waitForSnapshotStatus(store, output.snapshotId!, 'completed');
+
+      assert.deepStrictEqual(transfers, ['A', 'B']);
+    });
+
+    it('rejects a detached approval sent before its stream reports the interrupt', async () => {
+      let finish!: () => void;
+      const bank = new Promise<void>((resolve) => (finish = resolve));
+      const { agent, run, store, transfers, snapshotId } = await setup({
+        store: new SlowSessionStore(),
+        orders: ['A', 'B'],
+        onTransfer: (order) => (order === 'B' ? bank : undefined),
+      });
+      const { sessionId } = (await store.getSnapshot({ snapshotId }))!;
+      const session = agent.streamBidi({ snapshotId });
+      session.send(approve('A'));
+      // The store returns the new snapshot before its write has resolved.
+      let next = snapshotId;
+      while (next === snapshotId) {
+        next = (await store.getSnapshot({ sessionId }))!.snapshotId;
+      }
+
+      const other = run({ snapshotId: next }, approve('B'));
+      await sleep(2);
+      session.send({ ...approve('B'), detach: true });
+
+      const row = (await session.output).snapshotId!;
+      finish();
+      await other;
+      while (
+        (await store.getSnapshot({ snapshotId: row }))?.status === 'pending'
+      ) {}
+      assert.deepStrictEqual(transfers, ['A', 'B']);
+    });
+
+    it('detaches while the turn before a queued approval is being stored', async () => {
+      const { agent, store, transfers, snapshotId } = await setup({
+        store: new SlowSessionStore(),
+        orders: ['A', 'B'],
+      });
+      const { sessionId } = (await store.getSnapshot({ snapshotId }))!;
+      const session = agent.streamBidi({ snapshotId });
+      session.send(approve('A'));
+      session.send(approve('B'));
+      // The store returns the new snapshot before its write has resolved.
+      while (
+        (await store.getSnapshot({ sessionId }))?.snapshotId === snapshotId
+      ) {}
+
+      session.send({ detach: true });
+
+      const output = await session.output;
+      assert.strictEqual(output.finishReason, 'detached');
+      await waitForSnapshotStatus(store, output.snapshotId!, 'completed');
+      assert.deepStrictEqual(transfers, ['A', 'B']);
+    });
+
+    it('runs the tool once when both approvals detach in a second input', async () => {
+      const { run, store, transfers, snapshotId } = await setup({
+        store: new SlowSessionStore(),
+      });
+
+      const outputs = await Promise.all(
+        [1, 2].map(() => run({ snapshotId }, approve('A'), { detach: true }))
+      );
+      const detached = outputs.filter((o) => o.finishReason === 'detached');
+      for (const { snapshotId } of detached) {
+        await waitForSnapshotStatus(store, snapshotId!, 'completed');
+      }
+
+      assert.deepStrictEqual(transfers, ['A']);
+      assert.strictEqual(detached.length, 1);
+    });
+
+    it('passes the context of the caller to the store', async () => {
+      const contexts: unknown[] = [];
+      const store = new (class extends InMemorySessionStore<{}> {
+        async getSnapshot(options: GetSnapshotOptions) {
+          contexts.push(options.context);
+          return super.getSnapshot(options);
+        }
+      })();
+      const { run, snapshotId } = await setup({ store, orders: ['A', 'B'] });
+      const next = await run({ snapshotId }, approve('A'));
+
+      const caller = { auth: { uid: 'customer' } };
+      contexts.length = 0;
+      await runWithContext(caller, () =>
+        run({ snapshotId: next.snapshotId }, approve('B'))
+      );
+      // The paused snapshot, then the latest one, which is the same.
+      assert.deepStrictEqual(contexts, [caller, caller]);
+
+      contexts.length = 0;
+      await runWithContext(caller, () => run({ snapshotId }, approve('A')));
+      // The paused snapshot, the latest one, and the parent of the latest.
+      assert.deepStrictEqual(contexts, [caller, caller, caller]);
+    });
+
+    it('stays detached when the client leaves while the approval is checked', async () => {
+      const controller = new AbortController();
+      const store = new (class extends InMemorySessionStore<{}> {
+        async getSnapshot(options: GetSnapshotOptions) {
+          if (options.sessionId) controller.abort();
+          return super.getSnapshot(options);
+        }
+      })();
+      const { agent, transfers, snapshotId } = await setup({ store });
+
+      const session = agent.streamBidi(
+        { snapshotId },
+        { abortSignal: controller.signal }
+      );
+      session.send({ ...approve('A'), detach: true });
+
+      const output = await session.output;
+      assert.ok(controller.signal.aborted);
+      assert.strictEqual(output.finishReason, 'detached');
+      await waitForSnapshotStatus(store, output.snapshotId!, 'completed');
+      assert.deepStrictEqual(transfers, ['A']);
+    });
+
+    for (const [title, early, late] of [
+      ['with the approval', [], [{ ...approve('B'), detach: true }]],
+      ['after the approval', [], [approve('B'), { detach: true }]],
+      ['after a queued approval', [approve('B')], [{ detach: true }]],
+    ] as [string, AgentInput[], AgentInput[]][]) {
+      it(`answers the next interrupt of an open stream and detaches ${title}`, async () => {
+        const { agent, store, transfers, snapshotId } = await setup({
+          store: new SlowSessionStore(),
+          orders: ['A', 'B'],
+        });
+        const session = agent.streamBidi({ snapshotId });
+        [approve('A'), ...early].forEach((input) => session.send(input));
+        await turnEnd(session.stream);
+
+        late.forEach((input) => session.send(input));
+        const output = await session.output;
+        assert.strictEqual(output.finishReason, 'detached');
+        await waitForSnapshotStatus(store, output.snapshotId!, 'completed');
+
+        assert.deepStrictEqual(transfers, ['A', 'B']);
+      });
+    }
+
+    for (const detach of [false, true]) {
+      it(`answers two interrupts in one invocation (${detach ? 'detached' : 'attached'})`, async () => {
+        const { run, store, transfers, snapshotId } = await setup({
+          orders: ['A', 'B'],
+        });
+
+        const output = await run({ snapshotId }, approve('A'), {
+          ...approve('B'),
+          ...(detach && { detach }),
+        });
+        if (detach) {
+          await waitForSnapshotStatus(store, output.snapshotId!, 'completed');
+        }
+
+        assert.deepStrictEqual(transfers, ['A', 'B']);
+      });
+    }
   });
 
   describe('waitForSnapshot', () => {
